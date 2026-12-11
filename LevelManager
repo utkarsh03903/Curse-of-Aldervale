@@ -1,0 +1,387 @@
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.UI;
+using TMPro;
+
+// LEVEL 1 and LEVEL 2: collect all the rocks to open the portal.
+// Shows the rock counter plus a UNIT-7 badge (icon + name) beside it.
+public class LevelManager : MonoBehaviour
+{
+    public static LevelManager Instance;
+
+    [Header("References")]
+    public GameObject portal;
+
+    [Header("Collectables")]
+    public int totalRocksRequired = 6;
+
+    [Header("UNIT-7 Badge")]
+    public bool showUnitBadge = true;
+    [Tooltip("Optional portrait of UNIT-7. Leave empty to use the built-in icon.")]
+    public Sprite unitIcon;
+    public string unitName = "UNIT-7";
+    public Color accentColor = new Color(1f, 0.86f, 0.6f, 1f);
+
+    [Header("Counter Style")]
+    public int fontSize = 22;
+    public Color panelColor = new Color(0.04f, 0.05f, 0.08f, 0.85f);
+    public Color textColor = Color.white;
+
+    private int collected = 0;
+    private bool levelCleared = false;
+
+    private TextMeshProUGUI counterText;
+    private readonly HashSet<Rock> collectedRocks = new HashSet<Rock>();
+
+    void Awake()
+    {
+        Instance = this;
+    }
+
+    void Start()
+    {
+        collected = 0;
+        levelCleared = false;
+        collectedRocks.Clear();
+
+        CreateHud();
+        UpdateUI();
+
+        if (portal == null)
+        {
+            Debug.LogError("LevelManager: Assign the Portal in the Inspector!");
+            return;
+        }
+
+        portal.SetActive(false);
+
+        Debug.Log($"Level started. Required rocks: {totalRocksRequired}");
+
+        if (totalRocksRequired <= 0)
+            ActivatePortal();
+    }
+
+    void CreateHud()
+    {
+        GameObject canvasObject = new GameObject("RockCounterCanvas");
+
+        Canvas canvas = canvasObject.AddComponent<Canvas>();
+        canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+        canvas.sortingOrder = 100;
+
+        CanvasScaler scaler = canvasObject.AddComponent<CanvasScaler>();
+        scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+        scaler.referenceResolution = new Vector2(1920, 1080);
+        scaler.matchWidthOrHeight = 0.5f;
+
+        canvasObject.AddComponent<GraphicRaycaster>();
+
+        CreateCounterPanel(canvas.transform);
+
+        // UNIT-7 badge sits right beside the rock counter.
+        if (showUnitBadge)
+            CreateUnitBadge(canvas.transform, new Vector2(24f + 190f + 12f, -24f));
+    }
+
+    void CreateCounterPanel(Transform parent)
+    {
+        GameObject panelObject = new GameObject("RockCounterPanel");
+        panelObject.transform.SetParent(parent, false);
+
+        Image panel = panelObject.AddComponent<Image>();
+        panel.color = panelColor;
+        panel.raycastTarget = false;
+
+        RectTransform panelRect = panelObject.GetComponent<RectTransform>();
+        panelRect.anchorMin = new Vector2(0f, 1f);
+        panelRect.anchorMax = new Vector2(0f, 1f);
+        panelRect.pivot = new Vector2(0f, 1f);
+        panelRect.anchoredPosition = new Vector2(24f, -24f);
+        panelRect.sizeDelta = new Vector2(190f, 52f);
+
+        // Rock icon
+        GameObject iconObject = new GameObject("RockIcon");
+        iconObject.transform.SetParent(panelObject.transform, false);
+
+        Image icon = iconObject.AddComponent<Image>();
+        icon.sprite = CreateRockSprite();
+        icon.preserveAspect = true;
+        icon.raycastTarget = false;
+
+        RectTransform iconRect = iconObject.GetComponent<RectTransform>();
+        iconRect.anchorMin = new Vector2(0f, 0.5f);
+        iconRect.anchorMax = new Vector2(0f, 0.5f);
+        iconRect.pivot = new Vector2(0f, 0.5f);
+        iconRect.anchoredPosition = new Vector2(10f, 0f);
+        iconRect.sizeDelta = new Vector2(38f, 38f);
+
+        // Counter text
+        GameObject textObject = new GameObject("RockCounterText");
+        textObject.transform.SetParent(panelObject.transform, false);
+
+        counterText = textObject.AddComponent<TextMeshProUGUI>();
+        counterText.fontSize = fontSize;
+        counterText.color = textColor;
+        counterText.alignment = TextAlignmentOptions.Center;
+        counterText.fontStyle = FontStyles.Bold;
+        counterText.enableAutoSizing = true;
+        counterText.fontSizeMin = 14;
+        counterText.fontSizeMax = fontSize;
+        counterText.enableWordWrapping = false;
+        counterText.raycastTarget = false;
+
+        RectTransform textRect = textObject.GetComponent<RectTransform>();
+        textRect.anchorMin = Vector2.zero;
+        textRect.anchorMax = Vector2.one;
+        textRect.offsetMin = new Vector2(52f, 4f);
+        textRect.offsetMax = new Vector2(-6f, -4f);
+    }
+
+    void CreateUnitBadge(Transform parent, Vector2 position)
+    {
+        GameObject badgeObject = new GameObject("UnitBadgePanel");
+        badgeObject.transform.SetParent(parent, false);
+
+        Image panel = badgeObject.AddComponent<Image>();
+        panel.color = panelColor;
+        panel.raycastTarget = false;
+
+        RectTransform panelRect = badgeObject.GetComponent<RectTransform>();
+        panelRect.anchorMin = new Vector2(0f, 1f);
+        panelRect.anchorMax = new Vector2(0f, 1f);
+        panelRect.pivot = new Vector2(0f, 1f);
+        panelRect.anchoredPosition = position;
+        panelRect.sizeDelta = new Vector2(190f, 52f);
+
+        Outline outline = badgeObject.AddComponent<Outline>();
+        outline.effectColor = new Color(accentColor.r, accentColor.g, accentColor.b, 0.6f);
+        outline.effectDistance = new Vector2(1.5f, -1.5f);
+
+        // UNIT-7 icon
+        GameObject iconObject = new GameObject("UnitIcon");
+        iconObject.transform.SetParent(badgeObject.transform, false);
+
+        Image icon = iconObject.AddComponent<Image>();
+        icon.sprite = unitIcon != null ? unitIcon : CreateUnitSprite();
+        icon.preserveAspect = true;
+        icon.raycastTarget = false;
+
+        RectTransform iconRect = iconObject.GetComponent<RectTransform>();
+        iconRect.anchorMin = new Vector2(0f, 0.5f);
+        iconRect.anchorMax = new Vector2(0f, 0.5f);
+        iconRect.pivot = new Vector2(0f, 0.5f);
+        iconRect.anchoredPosition = new Vector2(8f, 0f);
+        iconRect.sizeDelta = new Vector2(40f, 40f);
+
+        // UNIT-7 name
+        GameObject textObject = new GameObject("UnitNameText");
+        textObject.transform.SetParent(badgeObject.transform, false);
+
+        TextMeshProUGUI nameText = textObject.AddComponent<TextMeshProUGUI>();
+        nameText.text = unitName;
+        nameText.fontSize = fontSize;
+        nameText.color = accentColor;
+        nameText.alignment = TextAlignmentOptions.Left;
+        nameText.fontStyle = FontStyles.Bold;
+        nameText.enableAutoSizing = true;
+        nameText.fontSizeMin = 14;
+        nameText.fontSizeMax = fontSize;
+        nameText.enableWordWrapping = false;
+        nameText.raycastTarget = false;
+
+        RectTransform textRect = textObject.GetComponent<RectTransform>();
+        textRect.anchorMin = Vector2.zero;
+        textRect.anchorMax = Vector2.one;
+        textRect.offsetMin = new Vector2(56f, 4f);
+        textRect.offsetMax = new Vector2(-8f, -4f);
+    }
+
+    // Preferred method: pass the specific Rock component.
+    // This prevents the same rock from counting twice.
+    public void RockCollected(Rock rock)
+    {
+        if (rock == null || levelCleared)
+            return;
+
+        if (!collectedRocks.Add(rock))
+        {
+            Debug.LogWarning("This rock has already been counted: " + rock.name);
+            return;
+        }
+
+        collected = collectedRocks.Count;
+        collected = Mathf.Min(collected, totalRocksRequired);
+
+        Debug.Log($"Rock registered: {rock.name} | {collected}/{totalRocksRequired}");
+
+        UpdateUI();
+
+        if (collected >= totalRocksRequired)
+            ActivatePortal();
+    }
+
+    // Compatibility with existing Rock.cs scripts that call
+    // RockCollected() without passing a Rock reference.
+    public void RockCollected()
+    {
+        if (levelCleared)
+            return;
+
+        if (collected >= totalRocksRequired)
+            return;
+
+        collected++;
+
+        Debug.Log($"Rock notification received: {collected}/{totalRocksRequired}");
+
+        UpdateUI();
+
+        if (collected >= totalRocksRequired)
+            ActivatePortal();
+    }
+
+    void UpdateUI()
+    {
+        if (counterText != null)
+            counterText.text = collected + " / " + totalRocksRequired;
+    }
+
+    void ActivatePortal()
+    {
+        if (levelCleared)
+            return;
+
+        levelCleared = true;
+
+        if (portal != null)
+        {
+            portal.SetActive(true);
+            Debug.Log("ALL ROCKS COLLECTED. PORTAL ACTIVATED!");
+        }
+        else
+        {
+            Debug.LogError("LevelManager: Portal reference is missing!");
+        }
+    }
+
+    Sprite CreateRockSprite()
+    {
+        const int size = 64;
+
+        Texture2D texture = new Texture2D(size, size, TextureFormat.RGBA32, false);
+        texture.filterMode = FilterMode.Bilinear;
+        texture.wrapMode = TextureWrapMode.Clamp;
+
+        Color32 clear = new Color32(0, 0, 0, 0);
+        Color32 dark = new Color32(70, 76, 88, 255);
+        Color32 mid = new Color32(125, 133, 147, 255);
+        Color32 light = new Color32(190, 198, 210, 255);
+
+        Color32[] pixels = new Color32[size * size];
+
+        Vector2[] points =
+        {
+            new Vector2(8, 22),
+            new Vector2(18, 10),
+            new Vector2(38, 7),
+            new Vector2(53, 20),
+            new Vector2(57, 34),
+            new Vector2(45, 51),
+            new Vector2(22, 55),
+            new Vector2(7, 42)
+        };
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                bool inside = false;
+
+                for (int i = 0, j = points.Length - 1; i < points.Length; j = i++)
+                {
+                    Vector2 a = points[i];
+                    Vector2 b = points[j];
+
+                    if ((a.y > y) != (b.y > y) &&
+                        x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x)
+                    {
+                        inside = !inside;
+                    }
+                }
+
+                Color32 pixel = clear;
+
+                if (inside)
+                {
+                    pixel = dark;
+
+                    if (y > 17 && y < 44 && x > 14 && x < 45)
+                        pixel = mid;
+
+                    if (x > 17 && x < 35 && y > 28 && y < 45)
+                        pixel = light;
+                }
+
+                pixels[y * size + x] = pixel;
+            }
+        }
+
+        texture.SetPixels32(pixels);
+        texture.Apply();
+
+        return Sprite.Create(texture, new Rect(0, 0, size, size),
+            new Vector2(0.5f, 0.5f), 100f);
+    }
+
+    // Built-in UNIT-7 icon: a steel helmet with a glowing visor.
+    Sprite CreateUnitSprite()
+    {
+        const int size = 1024;
+
+        Texture2D texture = new Texture2D(size, size, TextureFormat.RGBA32, false);
+        texture.filterMode = FilterMode.Bilinear;
+        texture.wrapMode = TextureWrapMode.Clamp;
+
+        Color32 clear = new Color32(0, 0, 0, 0);
+        Color32 steel = new Color32(62, 72, 88, 255);
+        Color32 rim = new Color32(120, 136, 158, 255);
+        Color32 visor = new Color32(70, 215, 255, 255);
+        Color32 visorHot = new Color32(200, 248, 255, 255);
+
+        Color32[] pixels = new Color32[size * size];
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float dx = x - 31.5f;
+                float dy = y - 29f;
+                float e = (dx * dx) / (26f * 26f) + (dy * dy) / (27f * 27f);
+
+                Color32 pixel = clear;
+
+                if (e <= 1f)
+                    pixel = e > 0.72f ? rim : steel;
+
+                if (Mathf.Abs(dx) <= 19f && dy >= -5f && dy <= 8f && e <= 0.9f)
+                {
+                    pixel = visor;
+
+                    if (Mathf.Abs(dx) <= 9f && dy >= -1f && dy <= 4f)
+                        pixel = visorHot;
+                }
+
+                if (Mathf.Abs(dx) <= 1.5f && y >= 55 && y <= 62)
+                    pixel = y >= 60 ? visor : rim;
+
+                pixels[y * size + x] = pixel;
+            }
+        }
+
+        texture.SetPixels32(pixels);
+        texture.Apply();
+
+        return Sprite.Create(texture, new Rect(0, 0, size, size),
+            new Vector2(0.5f, 0.5f), 100f);
+    }
+}
