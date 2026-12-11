@@ -1,0 +1,838 @@
+using System.Collections;
+using UnityEngine;
+using UnityEngine.InputSystem;
+
+/// <summary>
+/// 3-move Muay Thai style combo: left hook -> right cross-hook -> right roundhouse kick.
+/// Limbs are driven with a two-bone IK solver along curved paths, the hips/torso rotate
+/// and lunge into each strike, feet stay planted, and the striking limb is covered in
+/// electric lightning.
+/// </summary>
+public class PlayerCombat : MonoBehaviour
+{
+    [Header("Hit Detection")]
+    public float attackRange = 2.6f;
+    [Range(1f, 180f)] public float attackAngle = 75f;
+    public LayerMask obstructionLayers = ~0;
+
+    [Header("Combo Timing")]
+    public float attackDuration = 0.5f;     // punches
+    public float kickDuration = 0.75f;      // roundhouse is slower and heavier
+    public float attackCooldown = 0.06f;
+    [Tooltip("If the player waits longer than this after a move, the combo restarts.")]
+    public float comboResetTime = 1.0f;
+
+    [Header("Move Phases (fractions of the move duration)")]
+    [Range(0.1f, 0.5f)] public float windUpPortion = 0.26f;
+    [Range(0.05f, 0.4f)] public float strikePortion = 0.18f;
+    [Range(0f, 0.3f)] public float holdPortion = 0.1f;
+
+    [Header("Body Motion")]
+    public float lungeDistance = 0.22f;     // hips drive forward into punches
+    public float stanceDip = 0.05f;
+    public float punchHipTwist = 16f;
+    public float punchChestTwist = 24f;
+    public float punchLean = 8f;
+    public float kickHipTwist = 35f;
+    public float kickChestTwist = 15f;
+    public float kickLeanBack = 8f;
+    public float kickSideLean = 14f;
+
+    [Header("Reach (fraction of limb length)")]
+    [Range(0.7f, 1f)] public float punchReach = 0.95f;
+    [Range(0.7f, 1f)] public float kickReach = 0.95f;
+    [Tooltip("Kick contact height relative to the hip, in leg lengths.")]
+    public float kickHeight = 0.15f;
+
+    [Header("Limb Lightning")]
+    public bool enableLimbLightning = true;
+    public Color lightningColor = new Color(0.3f, 0.85f, 1f, 1f);
+    [Range(0.2f, 2f)] public float lightningIntensity = 1f;
+
+    [Header("Rig - Auto Detected")]
+    public Animator animator;
+    public Transform hips;
+    public Transform chest;
+    public Transform head;
+    public Transform leftUpperArm;
+    public Transform leftLowerArm;
+    public Transform leftHand;
+    public Transform rightUpperArm;
+    public Transform rightLowerArm;
+    public Transform rightHand;
+    public Transform leftUpperLeg;
+    public Transform leftLowerLeg;
+    public Transform leftFoot;
+    public Transform rightUpperLeg;
+    public Transform rightLowerLeg;
+    public Transform rightFoot;
+
+    [Header("Optional Audio")]
+    public AudioClip missSound;
+    [Range(0f, 1f)] public float missVolume = 0.3f;
+
+    AudioSource audioSource;
+    Coroutine attackRoutine;
+
+    bool attacking;
+    float nextAttackTime;
+    float lastAttackEndTime;
+    int comboIndex = -1;
+
+    // Move state read by LateUpdate
+    int activeMove = -1;
+    float moveT;
+    float windAmt, strikeAmt, recoverAmt, ikWeight, bodyExt, lungeAmt;
+    float phaseWEnd, phaseHEnd;
+
+    // ---------------- Limb lightning ----------------
+    class LimbFX
+    {
+        public Transform a, b, c;      // shoulder/hip, elbow/knee, hand/foot
+        public LineRenderer[] bolts;
+        public SpriteRenderer glow;
+        public Light pointLight;
+        public TrailRenderer trail;
+        public float charge;
+        public bool visible;
+    }
+
+    const int BoltPoints = 13;
+    static Material boltMaterial;
+    static Sprite glowSprite;
+    readonly Vector3[] boltBuffer = new Vector3[BoltPoints];
+
+    LimbFX leftArmFX, rightArmFX, leftLegFX, rightLegFX;
+
+    // ---------------------------------------------------------------
+    void Awake()
+    {
+        if (animator == null)
+            animator = GetComponentInChildren<Animator>();
+
+        if (animator != null && animator.isHuman)
+        {
+            Assign(ref hips, HumanBodyBones.Hips);
+            Assign(ref chest, HumanBodyBones.Chest);
+            Assign(ref chest, HumanBodyBones.Spine);
+            Assign(ref head, HumanBodyBones.Head);
+            Assign(ref leftUpperArm, HumanBodyBones.LeftUpperArm);
+            Assign(ref leftLowerArm, HumanBodyBones.LeftLowerArm);
+            Assign(ref leftHand, HumanBodyBones.LeftHand);
+            Assign(ref rightUpperArm, HumanBodyBones.RightUpperArm);
+            Assign(ref rightLowerArm, HumanBodyBones.RightLowerArm);
+            Assign(ref rightHand, HumanBodyBones.RightHand);
+            Assign(ref leftUpperLeg, HumanBodyBones.LeftUpperLeg);
+            Assign(ref leftLowerLeg, HumanBodyBones.LeftLowerLeg);
+            Assign(ref leftFoot, HumanBodyBones.LeftFoot);
+            Assign(ref rightUpperLeg, HumanBodyBones.RightUpperLeg);
+            Assign(ref rightLowerLeg, HumanBodyBones.RightLowerLeg);
+            Assign(ref rightFoot, HumanBodyBones.RightFoot);
+        }
+
+        audioSource = GetComponent<AudioSource>();
+        if (audioSource == null)
+            audioSource = gameObject.AddComponent<AudioSource>();
+        audioSource.playOnAwake = false;
+
+        if (enableLimbLightning)
+        {
+            leftArmFX = CreateLimbFX("LeftArm", leftUpperArm, leftLowerArm, leftHand);
+            rightArmFX = CreateLimbFX("RightArm", rightUpperArm, rightLowerArm, rightHand);
+            leftLegFX = CreateLimbFX("LeftLeg", leftUpperLeg, leftLowerLeg, leftFoot);
+            rightLegFX = CreateLimbFX("RightLeg", rightUpperLeg, rightLowerLeg, rightFoot);
+        }
+    }
+
+    void Assign(ref Transform slot, HumanBodyBones bone)
+    {
+        if (slot == null)
+            slot = animator.GetBoneTransform(bone);
+    }
+
+    // ---------------------------------------------------------------
+    //  Input / combo flow
+    // ---------------------------------------------------------------
+    void Update()
+    {
+        if (!attacking && comboIndex >= 0 &&
+            Time.time > lastAttackEndTime + comboResetTime)
+            comboIndex = -1;
+
+        if (Mouse.current == null ||
+            !Mouse.current.leftButton.wasPressedThisFrame)
+            return;
+
+        if (attacking || Time.time < nextAttackTime)
+            return;
+
+        comboIndex = (comboIndex + 1) % 3;
+
+        nextAttackTime = Time.time + attackCooldown;
+        attackRoutine = StartCoroutine(PerformAttack(comboIndex));
+    }
+
+    IEnumerator PerformAttack(int move)
+    {
+        attacking = true;
+        activeMove = move;
+        moveT = 0f;
+
+        float duration = Mathf.Max(0.2f, move == 2 ? kickDuration : attackDuration);
+        float elapsed = 0f;
+        bool damageAttempted = false;
+        float impactT = windUpPortion + strikePortion;
+
+        while (elapsed < duration)
+        {
+            elapsed += Time.deltaTime;
+            moveT = Mathf.Clamp01(elapsed / duration);
+
+            // The hit lands when the limb reaches full extension.
+            if (!damageAttempted && moveT >= impactT)
+            {
+                damageAttempted = true;
+                BurstFX(move);
+                TryHit(move);
+            }
+
+            yield return null;
+        }
+
+        ResetPose();
+        attacking = false;
+        lastAttackEndTime = Time.time;
+        attackRoutine = null;
+    }
+
+    void ResetPose()
+    {
+        activeMove = -1;
+        moveT = 0f;
+        ikWeight = 0f;
+    }
+
+    static float Smooth(float x)
+    {
+        x = Mathf.Clamp01(x);
+        return x * x * (3f - 2f * x);
+    }
+
+    static Vector3 Bezier(Vector3 a, Vector3 c, Vector3 b, float t)
+    {
+        float u = 1f - t;
+        return u * u * a + 2f * u * t * c + t * t * b;
+    }
+
+    void ComputePhase()
+    {
+        float t = moveT;
+        float wEnd = windUpPortion;
+        float sEnd = wEnd + strikePortion;
+        float hEnd = Mathf.Min(0.9f, sEnd + holdPortion);
+
+        phaseWEnd = wEnd;
+        phaseHEnd = hEnd;
+
+        windAmt = Smooth(t / wEnd);
+        strikeAmt = Smooth((t - wEnd) / (sEnd - wEnd));
+        recoverAmt = Smooth((t - hEnd) / (1f - hEnd));
+
+        // Fades the procedural pose in at the start and out at the end.
+        ikWeight = Smooth(t / 0.12f) * (1f - Smooth((t - 0.8f) / 0.2f));
+
+        // -0.5 while winding up (loads the opposite way), +1 at full strike.
+        bodyExt = Mathf.Lerp(-0.5f * windAmt, 1f, strikeAmt) * (1f - recoverAmt);
+        lungeAmt = strikeAmt * (1f - recoverAmt);
+    }
+
+    // ---------------------------------------------------------------
+    //  Pose + lightning (runs after the Animator)
+    // ---------------------------------------------------------------
+    void LateUpdate()
+    {
+        float strikeTarget = 0f;
+        float otherTarget = 0f;
+
+        if (activeMove >= 0)
+        {
+            ComputePhase();
+
+            if (ikWeight > 0.0001f)
+                ApplyPose();
+
+            strikeTarget = (0.4f * windAmt + 0.6f * strikeAmt) * (1f - recoverAmt);
+            otherTarget = 0.18f * ikWeight;
+        }
+
+        if (enableLimbLightning)
+        {
+            Camera cam = Camera.main;
+            UpdateLimbFX(leftArmFX, activeMove == 0 ? strikeTarget : otherTarget, cam);
+            UpdateLimbFX(rightArmFX, activeMove == 1 ? strikeTarget : otherTarget, cam);
+            UpdateLimbFX(leftLegFX, otherTarget, cam);
+            UpdateLimbFX(rightLegFX, activeMove == 2 ? strikeTarget : otherTarget, cam);
+        }
+    }
+
+    void ApplyPose()
+    {
+        Vector3 up = Vector3.up;
+        Vector3 f = Vector3.ProjectOnPlane(transform.forward, up).normalized;
+        Vector3 right = Vector3.Cross(up, f);
+        bool kicking = activeMove == 2;
+
+        // Remember where the animator put the feet so they stay planted.
+        Vector3 lfPos = Vector3.zero, rfPos = Vector3.zero;
+        Quaternion lfRot = Quaternion.identity, rfRot = Quaternion.identity;
+        if (leftFoot != null) { lfPos = leftFoot.position; lfRot = leftFoot.rotation; }
+        if (rightFoot != null) { rfPos = rightFoot.position; rfRot = rightFoot.rotation; }
+
+        ApplyBody(up, right, f, kicking);
+
+        // Arms (shoulders have now moved with the torso).
+        if (activeMove == 0)
+        {
+            PoseArm(leftUpperArm, leftLowerArm, leftHand, -1f, true, f, right);
+            PoseArm(rightUpperArm, rightLowerArm, rightHand, 1f, false, f, right);
+        }
+        else if (activeMove == 1)
+        {
+            PoseArm(rightUpperArm, rightLowerArm, rightHand, 1f, true, f, right);
+            PoseArm(leftUpperArm, leftLowerArm, leftHand, -1f, false, f, right);
+        }
+        else
+        {
+            PoseArm(leftUpperArm, leftLowerArm, leftHand, -1f, false, f, right);
+            PoseArm(rightUpperArm, rightLowerArm, rightHand, 1f, false, f, right);
+        }
+
+        // Legs
+        PinFoot(leftUpperLeg, leftLowerLeg, leftFoot, lfPos, lfRot, f);
+
+        if (kicking)
+            PoseKick(f, right, rfPos);
+        else
+            PinFoot(rightUpperLeg, rightLowerLeg, rightFoot, rfPos, rfRot, f);
+    }
+
+    void ApplyBody(Vector3 up, Vector3 right, Vector3 f, bool kicking)
+    {
+        float hipYaw, chestYaw, lean, roll = 0f, lunge;
+
+        if (activeMove == 0)        // left hook: left side drives forward (+yaw)
+        {
+            hipYaw = punchHipTwist * bodyExt;
+            chestYaw = punchChestTwist * bodyExt;
+            lean = punchLean * lungeAmt;
+            lunge = lungeDistance;
+        }
+        else if (activeMove == 1)   // right cross-hook (-yaw)
+        {
+            hipYaw = -punchHipTwist * bodyExt;
+            chestYaw = -punchChestTwist * bodyExt;
+            lean = punchLean * lungeAmt;
+            lunge = lungeDistance;
+        }
+        else                        // roundhouse: hips turn over the kick
+        {
+            hipYaw = -kickHipTwist * bodyExt;
+            chestYaw = -kickChestTwist * bodyExt;
+            lean = -kickLeanBack * lungeAmt;
+            roll = kickSideLean * lungeAmt;
+            lunge = lungeDistance * 0.4f;
+        }
+
+        float w = ikWeight;
+
+        if (hips != null)
+        {
+            hips.rotation = Quaternion.AngleAxis(hipYaw * w, up) * hips.rotation;
+            hips.position += (f * (lunge * lungeAmt) - up * (stanceDip * lungeAmt)) * w;
+        }
+
+        if (chest != null)
+        {
+            chest.rotation =
+                Quaternion.AngleAxis(chestYaw * w, up) *
+                Quaternion.AngleAxis(lean * w, right) *
+                Quaternion.AngleAxis(roll * w, f) *
+                chest.rotation;
+        }
+
+        // Keep the eyes on the target while the body rotates.
+        if (head != null)
+        {
+            float totalYaw = hipYaw + chestYaw;
+            head.rotation =
+                Quaternion.AngleAxis(-totalYaw * 0.6f * w, up) * head.rotation;
+        }
+    }
+
+    // ----- Arms: fist follows a curved path, elbow placed by a pole target -----
+    void PoseArm(Transform upper, Transform lower, Transform hand,
+                 float outwardSign, bool punching, Vector3 f, Vector3 right)
+    {
+        if (upper == null || lower == null || hand == null)
+            return;
+
+        Vector3 u = Vector3.up;
+        Vector3 o = right * outwardSign;       // away from the body
+        Vector3 S = upper.position;            // shoulder
+        float L = Vector3.Distance(S, lower.position) +
+                  Vector3.Distance(lower.position, hand.position);
+
+        Vector3 guard = S + f * (0.42f * L) + u * (0.18f * L) - o * (0.12f * L);
+        Vector3 guardPole = S - u * L + o * (0.5f * L) - f * (0.2f * L);
+
+        if (!punching)
+        {
+            SolveTwoBone(upper, lower, hand, guard, guardPole, ikWeight * 0.85f);
+            return;
+        }
+
+        Vector3 wind, ctrl, strike, poleW, poleS;
+
+        if (activeMove == 0)
+        {
+            // Hook: fist loops from out wide, swinging in across the body.
+            wind = S + f * (0.10f * L) + o * (0.70f * L) + u * (0.05f * L);
+            ctrl = S + f * (0.85f * L) + o * (0.85f * L) + u * (0.08f * L);
+            strike = S + f * (0.93f * punchReach * L) - o * (0.25f * L) + u * (0.05f * L);
+            poleW = S + o * L - f * (0.2f * L) + u * (0.3f * L);
+            poleS = S + o * L - f * (0.1f * L) + u * (0.3f * L);
+        }
+        else
+        {
+            // Cross-hook: from the chin, driving through with a slight arc.
+            wind = S + f * (0.25f * L) + o * (0.20f * L) + u * (0.12f * L);
+            ctrl = S + f * (0.65f * L) + o * (0.12f * L) + u * (0.18f * L);
+            strike = S + f * (1.0f * punchReach * L) - o * (0.10f * L) + u * (0.10f * L);
+            poleW = S - u * L + o * (0.4f * L);
+            poleS = S - u * L + o * (0.5f * L);
+        }
+
+        Vector3 p, pole;
+
+        if (moveT < phaseWEnd)
+        {
+            p = Vector3.Lerp(guard, wind, windAmt);
+            pole = Vector3.Lerp(guardPole, poleW, windAmt);
+        }
+        else if (moveT < phaseHEnd)
+        {
+            p = Bezier(wind, ctrl, strike, strikeAmt);
+            pole = Vector3.Lerp(poleW, poleS, strikeAmt);
+        }
+        else
+        {
+            p = Vector3.Lerp(strike, guard, recoverAmt);
+            pole = Vector3.Lerp(poleS, guardPole, recoverAmt);
+        }
+
+        SolveTwoBone(upper, lower, hand, p, pole, ikWeight);
+    }
+
+    // ----- Roundhouse kick: foot swings in an arc from outside to across -----
+    void PoseKick(Vector3 f, Vector3 right, Vector3 footAnimPos)
+    {
+        if (rightUpperLeg == null || rightLowerLeg == null || rightFoot == null)
+            return;
+
+        Vector3 u = Vector3.up;
+        Vector3 o = right;
+        Vector3 H = rightUpperLeg.position;
+        float Lg = Vector3.Distance(H, rightLowerLeg.position) +
+                   Vector3.Distance(rightLowerLeg.position, rightFoot.position);
+
+        Vector3 chamber = H + o * (0.5f * Lg) + f * (0.25f * Lg) - u * (0.5f * Lg);
+        Vector3 ctrl = H + o * (1.0f * Lg) + f * (0.5f * Lg) + u * (0.15f * Lg);
+        Vector3 strike = H + f * (0.95f * kickReach * Lg) - o * (0.2f * Lg)
+                         + u * (kickHeight * Lg);
+
+        Vector3 poleC = H + f * Lg + o * (0.5f * Lg) + u * (0.5f * Lg);
+        Vector3 poleS = H + o * Lg + f * (0.2f * Lg) + u * (0.6f * Lg);
+
+        Vector3 p, pole;
+
+        if (moveT < phaseWEnd)
+        {
+            p = Vector3.Lerp(footAnimPos, chamber, windAmt);
+            pole = poleC;
+        }
+        else if (moveT < phaseHEnd)
+        {
+            p = Bezier(chamber, ctrl, strike, strikeAmt);
+            pole = Vector3.Lerp(poleC, poleS, strikeAmt);
+        }
+        else
+        {
+            p = Vector3.Lerp(strike, footAnimPos, recoverAmt);
+            pole = Vector3.Lerp(poleS, poleC, recoverAmt);
+        }
+
+        SolveTwoBone(rightUpperLeg, rightLowerLeg, rightFoot, p, pole, ikWeight);
+    }
+
+    void PinFoot(Transform upperLeg, Transform lowerLeg, Transform foot,
+                 Vector3 pinnedPos, Quaternion pinnedRot, Vector3 f)
+    {
+        if (upperLeg == null || lowerLeg == null || foot == null)
+            return;
+
+        Vector3 kneePole = lowerLeg.position + f * 0.3f;
+        SolveTwoBone(upperLeg, lowerLeg, foot, pinnedPos, kneePole, ikWeight);
+        foot.rotation = Quaternion.Slerp(foot.rotation, pinnedRot, ikWeight);
+    }
+
+    // Analytic two-bone IK (shoulder/elbow/hand or hip/knee/foot).
+    static void SolveTwoBone(Transform root, Transform mid, Transform end,
+                             Vector3 target, Vector3 pole, float weight)
+    {
+        if (weight <= 0.001f)
+            return;
+
+        Quaternion origRoot = root.rotation;
+        Quaternion origMid = mid.rotation;
+
+        Vector3 p0 = root.position;
+        float a = Vector3.Distance(p0, mid.position);
+        float b = Vector3.Distance(mid.position, end.position);
+        if (a < 1e-4f || b < 1e-4f)
+            return;
+
+        Vector3 toTarget = target - p0;
+        float d = toTarget.magnitude;
+        if (d < 1e-4f)
+            return;
+
+        Vector3 dir = toTarget / d;
+        d = Mathf.Clamp(d, Mathf.Abs(a - b) + 0.001f, a + b - 0.001f);
+
+        float x = (a * a - b * b + d * d) / (2f * d);
+        float h = Mathf.Sqrt(Mathf.Max(0f, a * a - x * x));
+
+        Vector3 poleDir = Vector3.ProjectOnPlane(pole - p0, dir);
+        if (poleDir.sqrMagnitude < 1e-6f)
+            poleDir = Vector3.ProjectOnPlane(mid.position - p0, dir);
+        if (poleDir.sqrMagnitude < 1e-6f)
+            return;
+        poleDir.Normalize();
+
+        Vector3 elbow = p0 + dir * x + poleDir * h;
+        Vector3 goal = p0 + dir * d;
+
+        root.rotation =
+            Quaternion.FromToRotation(mid.position - p0, elbow - p0) * root.rotation;
+        mid.rotation =
+            Quaternion.FromToRotation(end.position - mid.position,
+                                      goal - mid.position) * mid.rotation;
+
+        if (weight < 0.999f)
+        {
+            Quaternion fr = root.rotation;
+            Quaternion fm = mid.rotation;
+            root.rotation = Quaternion.Slerp(origRoot, fr, weight);
+            mid.rotation = Quaternion.Slerp(origMid, fm, weight);
+        }
+    }
+
+    // ---------------------------------------------------------------
+    //  Hit logic
+    // ---------------------------------------------------------------
+    void TryHit(int move)
+    {
+        MasterRock[] bosses = FindObjectsByType<MasterRock>(
+            FindObjectsSortMode.None);
+
+        MasterRock target = null;
+        float nearestDistance = float.MaxValue;
+
+        foreach (MasterRock boss in bosses)
+        {
+            if (boss == null || boss.IsDefeated)
+                continue;
+
+            Vector3 offset = boss.transform.position - transform.position;
+            float distance = offset.magnitude;
+
+            if (distance > attackRange || distance < 0.01f)
+                continue;
+
+            Vector3 flatDirection = offset;
+            flatDirection.y = 0f;
+
+            if (flatDirection.sqrMagnitude < 0.001f)
+                continue;
+
+            if (Vector3.Angle(transform.forward, flatDirection) > attackAngle)
+                continue;
+
+            if (distance < nearestDistance)
+            {
+                nearestDistance = distance;
+                target = boss;
+            }
+        }
+
+        if (target == null)
+        {
+            RegisterMiss();
+            return;
+        }
+
+        Vector3 origin = transform.position + Vector3.up;
+        Vector3 targetPoint = target.transform.position + Vector3.up * 0.8f;
+        Vector3 direction = targetPoint - origin;
+
+        if (Physics.Raycast(origin, direction.normalized, out RaycastHit hit,
+            direction.magnitude, obstructionLayers,
+            QueryTriggerInteraction.Ignore))
+        {
+            Transform hitTransform = hit.collider.transform;
+
+            if (hitTransform != target.transform &&
+                !hitTransform.IsChildOf(target.transform))
+            {
+                RegisterMiss();
+                return;
+            }
+        }
+
+        // Every landed hit counts; MasterRock decides when health drops.
+        target.ReceiveHit(targetPoint, move);
+    }
+
+    void RegisterMiss()
+    {
+        PlayMissSound();
+    }
+
+    void PlayMissSound()
+    {
+        if (missSound != null && audioSource != null)
+            audioSource.PlayOneShot(missSound, missVolume);
+    }
+
+    // ---------------------------------------------------------------
+    //  Limb lightning: jittering bolts along the limb, a glow, a point
+    //  light and a short energy trail on the fist / foot.
+    // ---------------------------------------------------------------
+    static void EnsureFxAssets()
+    {
+        if (boltMaterial == null)
+        {
+            Shader shader = Shader.Find("Sprites/Default");
+            if (shader == null)
+                shader = Shader.Find("Universal Render Pipeline/Particles/Unlit");
+            if (shader == null)
+                shader = Shader.Find("Unlit/Color");
+
+            if (shader != null)
+                boltMaterial = new Material(shader);
+        }
+
+        if (glowSprite == null)
+        {
+            const int size = 64;
+            Texture2D tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            Color[] px = new Color[size * size];
+
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = (x + 0.5f) / size * 2f - 1f;
+                    float dy = (y + 0.5f) / size * 2f - 1f;
+                    float d = Mathf.Sqrt(dx * dx + dy * dy);
+                    float a = d >= 1f ? 0f : Mathf.Pow(1f - d, 2.2f);
+                    px[y * size + x] = new Color(1f, 1f, 1f, a);
+                }
+            }
+
+            tex.SetPixels(px);
+            tex.Apply();
+            glowSprite = Sprite.Create(tex, new Rect(0, 0, size, size),
+                new Vector2(0.5f, 0.5f), size);
+        }
+    }
+
+    LimbFX CreateLimbFX(string label, Transform a, Transform b, Transform c)
+    {
+        if (a == null || b == null || c == null)
+            return null;
+
+        EnsureFxAssets();
+
+        LimbFX fx = new LimbFX { a = a, b = b, c = c, bolts = new LineRenderer[2] };
+
+        GameObject root = new GameObject(label + "_Lightning");
+        root.transform.SetParent(transform, false);
+
+        for (int i = 0; i < 2; i++)
+        {
+            GameObject go = new GameObject("Bolt" + i);
+            go.transform.SetParent(root.transform, false);
+
+            LineRenderer lr = go.AddComponent<LineRenderer>();
+            lr.useWorldSpace = true;
+            lr.positionCount = BoltPoints;
+            lr.numCapVertices = 3;
+            lr.numCornerVertices = 3;
+            lr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            lr.receiveShadows = false;
+            if (boltMaterial != null)
+                lr.material = boltMaterial;
+            lr.enabled = false;
+            fx.bolts[i] = lr;
+        }
+
+        GameObject glowObj = new GameObject("Glow");
+        glowObj.transform.SetParent(c, false);
+        fx.glow = glowObj.AddComponent<SpriteRenderer>();
+        fx.glow.sprite = glowSprite;
+        fx.glow.sortingOrder = 600;
+        fx.glow.enabled = false;
+
+        GameObject lightObj = new GameObject("LimbLight");
+        lightObj.transform.SetParent(c, false);
+        fx.pointLight = lightObj.AddComponent<Light>();
+        fx.pointLight.type = LightType.Point;
+        fx.pointLight.range = 2.5f;
+        fx.pointLight.shadows = LightShadows.None;
+        fx.pointLight.color = lightningColor;
+        fx.pointLight.enabled = false;
+
+        GameObject trailObj = new GameObject("EnergyTrail");
+        trailObj.transform.SetParent(c, false);
+        fx.trail = trailObj.AddComponent<TrailRenderer>();
+        fx.trail.time = 0.2f;
+        fx.trail.minVertexDistance = 0.03f;
+        fx.trail.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        fx.trail.receiveShadows = false;
+        if (boltMaterial != null)
+            fx.trail.material = boltMaterial;
+        fx.trail.emitting = false;
+
+        return fx;
+    }
+
+    void SetFxVisible(LimbFX fx, bool on)
+    {
+        fx.visible = on;
+
+        for (int i = 0; i < fx.bolts.Length; i++)
+            fx.bolts[i].enabled = on;
+
+        fx.glow.enabled = on;
+        fx.pointLight.enabled = on;
+
+        if (!on)
+        {
+            fx.trail.emitting = false;
+            fx.trail.Clear();
+        }
+    }
+
+    void UpdateLimbFX(LimbFX fx, float target, Camera cam)
+    {
+        if (fx == null)
+            return;
+
+        fx.charge = Mathf.MoveTowards(fx.charge, target,
+            Time.deltaTime * (target > fx.charge ? 10f : 3.5f));
+
+        float c = fx.charge * lightningIntensity;
+        bool on = c > 0.03f;
+
+        if (on != fx.visible)
+            SetFxVisible(fx, on);
+
+        if (!on)
+            return;
+
+        // Electric bolts along the whole limb (shoulder -> elbow -> hand).
+        Vector3 pa = fx.a.position;
+        Vector3 pb = fx.b.position;
+        Vector3 pc = fx.c.position;
+        float amp = 0.05f * (0.6f + c);
+
+        for (int i = 0; i < fx.bolts.Length; i++)
+        {
+            for (int k = 0; k < BoltPoints; k++)
+            {
+                float s = (float)k / (BoltPoints - 1);
+                Vector3 pos = s < 0.5f
+                    ? Vector3.Lerp(pa, pb, s * 2f)
+                    : Vector3.Lerp(pb, pc, (s - 0.5f) * 2f);
+
+                if (k != 0 && k != BoltPoints - 1)
+                    pos += Random.insideUnitSphere * amp * (i == 0 ? 1f : 0.6f);
+
+                boltBuffer[k] = pos;
+            }
+
+            fx.bolts[i].SetPositions(boltBuffer);
+
+            Color col = i == 0 ? lightningColor : Color.white;
+            col.a = Mathf.Clamp01(c);
+            fx.bolts[i].startColor = col;
+            fx.bolts[i].endColor = col;
+            fx.bolts[i].widthMultiplier = (i == 0 ? 0.05f : 0.02f) * (0.6f + c);
+        }
+
+        // Glow on the fist / foot
+        Color gc = Color.Lerp(lightningColor, Color.white, Mathf.Clamp01(c - 0.6f));
+        gc.a = Mathf.Clamp01(c * 0.9f);
+        fx.glow.color = gc;
+        fx.glow.transform.localScale = Vector3.one * (0.45f * (0.6f + c));
+        if (cam != null)
+            fx.glow.transform.rotation = cam.transform.rotation;
+
+        // Light cast on the surroundings
+        fx.pointLight.color = lightningColor;
+        fx.pointLight.intensity = 2.5f * c * Random.Range(0.8f, 1.15f);
+
+        // Energy trail follows fast strikes
+        Color tc = lightningColor;
+        tc.a = 0.9f;
+        fx.trail.startColor = tc;
+        tc.a = 0f;
+        fx.trail.endColor = tc;
+        fx.trail.widthMultiplier = 0.16f * Mathf.Clamp01(c);
+        fx.trail.emitting = c > 0.35f;
+    }
+
+    // Brief flash of charge at the moment of impact.
+    void BurstFX(int move)
+    {
+        LimbFX fx = move == 0 ? leftArmFX : move == 1 ? rightArmFX : rightLegFX;
+        if (fx != null)
+            fx.charge = 1.6f;
+    }
+
+    void HideAllFX()
+    {
+        LimbFX[] all = { leftArmFX, rightArmFX, leftLegFX, rightLegFX };
+        foreach (LimbFX fx in all)
+        {
+            if (fx == null)
+                continue;
+            fx.charge = 0f;
+            if (fx.visible)
+                SetFxVisible(fx, false);
+        }
+    }
+
+    void OnDisable()
+    {
+        if (attackRoutine != null)
+            StopCoroutine(attackRoutine);
+
+        attackRoutine = null;
+        attacking = false;
+        ResetPose();
+        HideAllFX();
+    }
+}
