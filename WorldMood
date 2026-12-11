@@ -1,0 +1,769 @@
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+// Sets the mood of every level automatically (no setup needed):
+//  - calms the glittery specular shine on the world
+//  - turns the flat ground planes into rough sand
+//  - scatters a few dark navy stains on the ground
+//  - adds a light drizzle (heavier in later levels) and a little haze
+// To tweak it, add this component to an empty GameObject in the scene.
+public class WorldMood : MonoBehaviour
+{
+    [Header("Shine")]
+    public bool calmShine = true;
+    [Range(0f, 1f)] public float maxSmoothness = 0.12f;
+    [Range(0f, 1f)] public float maxMetallic = 0.05f;
+
+    [Header("Sandy ground")]
+    public bool sandyGround = true;
+    public string[] groundNameContains = new string[] { "plane", "ground", "floor" };
+    public Renderer[] extraGround;
+    public float minGroundSize = 8f;
+    public float sandTileMeters = 3f;
+    public Color sandLight = new Color(0.66f, 0.56f, 0.41f, 1f);
+    public Color sandDark = new Color(0.47f, 0.38f, 0.27f, 1f);
+    public float sandBumpiness = 1.4f;
+
+    [Header("Mountain blend")]
+    public bool blendMountains = true;
+
+    [Header("Navy stains")]
+    public bool stains = true;
+    public int stainCount = 6;
+    public float stainAreaRadius = 40f;
+    public Vector2 stainSize = new Vector2(1.6f, 4.2f);
+    public Color stainColor = new Color(0.02f, 0.04f, 0.11f, 1f);
+    [Range(0f, 1f)] public float stainOpacity = 0.55f;
+
+    [Header("Drizzle")]
+    public bool autoRainByLevel = true;
+    public float[] rainByLevel = new float[] { 0.2f, 0.45f, 0.75f };
+    public bool rainSplashes = true;
+    [Range(0f, 1f)] public float rain = 0.2f;
+    public AudioClip rainSound;
+
+    [Header("Atmosphere")]
+    public bool moodAtmosphere = true;
+    public Color fogColor = new Color(0.43f, 0.47f, 0.53f, 1f);
+    public float fogDensity = 0.0035f;
+    [Range(0.3f, 1f)] public float skyExposure = 0.85f;
+    [Range(0.3f, 1f)] public float sunDim = 0.85f;
+
+    public Texture2D SandAlbedo { get; private set; }
+    public Color SandTint { get; private set; }
+
+    readonly List<Object> made = new List<Object>();
+    Transform playerT;
+    Transform rainRoot;
+    float rainAmount;
+
+    // makes sure every scene gets a WorldMood, even if you never add one
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
+    static void Hook()
+    {
+        SceneManager.sceneLoaded -= OnSceneLoaded;
+        SceneManager.sceneLoaded += OnSceneLoaded;
+    }
+
+    static void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+    {
+        if (FindFirstObjectByType<WorldMood>() == null)
+        {
+            new GameObject("WorldMood (auto)").AddComponent<WorldMood>();
+        }
+    }
+
+    void Start()
+    {
+        GameObject p = GameObject.FindGameObjectWithTag("Player");
+        if (p != null)
+        {
+            playerT = p.transform;
+        }
+
+        rainAmount = ResolveRain();
+
+        List<Renderer> ground = FindGround();
+
+        if (calmShine)
+        {
+            CalmShine(ground);
+        }
+        if (sandyGround && ground.Count > 0)
+        {
+            BuildSand(ground);
+        }
+        if (blendMountains && SandAlbedo != null)
+        {
+            MountainBlend blend = gameObject.AddComponent<MountainBlend>();
+            blend.Run(this, ground);
+        }
+        if (stains)
+        {
+            ScatterStains(ground);
+        }
+        if (moodAtmosphere)
+        {
+            ApplyAtmosphere();
+        }
+        BuildRain();
+    }
+
+    void OnDestroy()
+    {
+        for (int i = 0; i < made.Count; i++)
+        {
+            if (made[i] != null)
+            {
+                Destroy(made[i]);
+            }
+        }
+        if (rainRoot != null)
+        {
+            Destroy(rainRoot.gameObject);
+        }
+    }
+
+    // ------------------------------------------------------------ shine
+
+    public bool IsProtected(Renderer r)
+    {
+        if (playerT != null && r.transform.IsChildOf(playerT))
+        {
+            return true;
+        }
+        if (r.GetComponentInParent<Rock>() != null)
+        {
+            return true;
+        }
+        if (r.GetComponentInParent<Portal>() != null)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    void CalmShine(List<Renderer> ground)
+    {
+        Dictionary<Material, Material> map = new Dictionary<Material, Material>();
+        Renderer[] all = FindObjectsByType<Renderer>(FindObjectsSortMode.None);
+
+        for (int i = 0; i < all.Length; i++)
+        {
+            Renderer r = all[i];
+            if (!(r is MeshRenderer) && !(r is SkinnedMeshRenderer))
+            {
+                continue;
+            }
+            if (ground.Contains(r) || IsProtected(r))
+            {
+                continue;
+            }
+
+            Material[] mats = r.sharedMaterials;
+            bool changed = false;
+            for (int m = 0; m < mats.Length; m++)
+            {
+                Material src = mats[m];
+                if (src == null)
+                {
+                    continue;
+                }
+                if (!src.HasProperty("_Smoothness") && !src.HasProperty("_Glossiness"))
+                {
+                    continue;
+                }
+
+                Material copy;
+                if (!map.TryGetValue(src, out copy))
+                {
+                    copy = new Material(src);
+                    Calm(copy);
+                    map[src] = copy;
+                    made.Add(copy);
+                }
+                mats[m] = copy;
+                changed = true;
+            }
+            if (changed)
+            {
+                r.sharedMaterials = mats;
+            }
+        }
+    }
+
+    void Calm(Material m)
+    {
+        if (m.HasProperty("_Smoothness"))
+        {
+            m.SetFloat("_Smoothness", Mathf.Min(m.GetFloat("_Smoothness"), maxSmoothness));
+        }
+        if (m.HasProperty("_Glossiness"))
+        {
+            m.SetFloat("_Glossiness", Mathf.Min(m.GetFloat("_Glossiness"), maxSmoothness));
+        }
+        if (m.HasProperty("_GlossMapScale"))
+        {
+            m.SetFloat("_GlossMapScale", Mathf.Min(m.GetFloat("_GlossMapScale"), maxSmoothness));
+        }
+        if (m.HasProperty("_Metallic"))
+        {
+            m.SetFloat("_Metallic", Mathf.Min(m.GetFloat("_Metallic"), maxMetallic));
+        }
+        if (m.HasProperty("_SpecularHighlights"))
+        {
+            m.SetFloat("_SpecularHighlights", 0f);
+            m.EnableKeyword("_SPECULARHIGHLIGHTS_OFF");
+        }
+        if (m.HasProperty("_EnvironmentReflections"))
+        {
+            m.SetFloat("_EnvironmentReflections", 0f);
+            m.EnableKeyword("_ENVIRONMENTREFLECTIONS_OFF");
+        }
+    }
+
+    // ------------------------------------------------------------ ground
+
+    List<Renderer> FindGround()
+    {
+        List<Renderer> list = new List<Renderer>();
+        Renderer[] all = FindObjectsByType<Renderer>(FindObjectsSortMode.None);
+
+        for (int i = 0; i < all.Length; i++)
+        {
+            Renderer r = all[i];
+            if (!(r is MeshRenderer) || IsProtected(r))
+            {
+                continue;
+            }
+            Vector3 size = r.bounds.size;
+            if (size.x < minGroundSize || size.z < minGroundSize)
+            {
+                continue;
+            }
+
+            string n = r.name.ToLower();
+            for (int k = 0; k < groundNameContains.Length; k++)
+            {
+                if (n.Contains(groundNameContains[k]))
+                {
+                    list.Add(r);
+                    break;
+                }
+            }
+        }
+
+        if (extraGround != null)
+        {
+            for (int i = 0; i < extraGround.Length; i++)
+            {
+                if (extraGround[i] != null && !list.Contains(extraGround[i]))
+                {
+                    list.Add(extraGround[i]);
+                }
+            }
+        }
+        return list;
+    }
+
+    void BuildSand(List<Renderer> ground)
+    {
+        Texture2D albedo;
+        Texture2D normal;
+        GenerateSand(out albedo, out normal);
+        SandAlbedo = albedo;
+
+        Shader lit = Shader.Find("Universal Render Pipeline/Lit");
+        if (lit == null)
+        {
+            lit = Shader.Find("Standard");
+        }
+        if (lit == null)
+        {
+            return;
+        }
+
+        float damp = 1f - 0.22f * rainAmount;
+        Color tint = new Color(damp, damp, damp, 1f);
+        SandTint = tint;
+        float smooth = 0.03f + 0.08f * rainAmount;
+
+        for (int i = 0; i < ground.Count; i++)
+        {
+            Renderer r = ground[i];
+            Material m = new Material(lit);
+            made.Add(m);
+
+            m.SetTexture("_BaseMap", albedo);
+            m.SetTexture("_MainTex", albedo);
+            m.SetColor("_BaseColor", tint);
+            m.SetColor("_Color", tint);
+            m.SetFloat("_Metallic", 0f);
+            m.SetFloat("_Smoothness", smooth);
+            m.SetFloat("_Glossiness", smooth);
+            m.SetFloat("_SpecularHighlights", 0f);
+            m.EnableKeyword("_SPECULARHIGHLIGHTS_OFF");
+            m.SetFloat("_EnvironmentReflections", 0f);
+            m.EnableKeyword("_ENVIRONMENTREFLECTIONS_OFF");
+
+            m.SetTexture("_BumpMap", normal);
+            m.SetFloat("_BumpScale", sandBumpiness);
+            m.EnableKeyword("_NORMALMAP");
+
+            Vector3 size = r.bounds.size;
+            Vector2 tiles = new Vector2(Mathf.Max(1f, size.x / sandTileMeters), Mathf.Max(1f, size.z / sandTileMeters));
+            m.SetTextureScale("_BaseMap", tiles);
+            m.SetTextureScale("_MainTex", tiles);
+
+            r.sharedMaterial = m;
+        }
+    }
+
+    void GenerateSand(out Texture2D albedo, out Texture2D normal)
+    {
+        int size = 512;
+        float[] h = new float[size * size];
+        Color32[] col = new Color32[size * size];
+
+        Random.State saved = Random.state;
+        Random.InitState(7);
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float v = 0.50f * Tile(x, y, size, 96f, 0f)
+                        + 0.30f * Tile(x, y, size, 34f, 31f)
+                        + 0.20f * Tile(x, y, size, 9f, 57f);
+                float grain = (Random.value - 0.5f) * 0.14f;
+                float height = Mathf.Clamp01(v + grain);
+                h[y * size + x] = height;
+
+                float t = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.25f, 0.8f, height));
+                col[y * size + x] = Color.Lerp(sandDark, sandLight, t);
+            }
+        }
+
+        Random.state = saved;
+
+        albedo = new Texture2D(size, size, TextureFormat.RGBA32, true);
+        albedo.wrapMode = TextureWrapMode.Repeat;
+        albedo.anisoLevel = 8;
+        albedo.SetPixels32(col);
+        albedo.Apply(true);
+        made.Add(albedo);
+
+        // normal map from the height field, wrapping at the edges so it tiles
+        Color32[] nrm = new Color32[size * size];
+        float strength = 3.5f;
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float l = h[y * size + (x - 1 + size) % size];
+                float r = h[y * size + (x + 1) % size];
+                float d = h[((y - 1 + size) % size) * size + x];
+                float u = h[((y + 1) % size) * size + x];
+
+                Vector3 n = new Vector3((l - r) * strength, (d - u) * strength, 1f).normalized;
+                nrm[y * size + x] = new Color32(
+                    (byte)((n.x * 0.5f + 0.5f) * 255f),
+                    (byte)((n.y * 0.5f + 0.5f) * 255f),
+                    (byte)((n.z * 0.5f + 0.5f) * 255f),
+                    255);
+            }
+        }
+
+        normal = new Texture2D(size, size, TextureFormat.RGBA32, true, true);
+        normal.wrapMode = TextureWrapMode.Repeat;
+        normal.anisoLevel = 8;
+        normal.SetPixels32(nrm);
+        normal.Apply(true);
+        made.Add(normal);
+    }
+
+    // perlin noise that tiles seamlessly
+    static float Tile(float x, float y, int size, float freq, float off)
+    {
+        float u = x / size * freq + off;
+        float v = y / size * freq + off;
+        float a = Mathf.PerlinNoise(u, v);
+        float b = Mathf.PerlinNoise(u - freq, v);
+        float c = Mathf.PerlinNoise(u - freq, v - freq);
+        float d = Mathf.PerlinNoise(u, v - freq);
+        float fx = x / size;
+        float fy = y / size;
+        return a * (1f - fx) * (1f - fy) + b * fx * (1f - fy) + c * fx * fy + d * (1f - fx) * fy;
+    }
+
+    // ------------------------------------------------------------ stains
+
+    void ScatterStains(List<Renderer> ground)
+    {
+        Shader sh = Shader.Find("UNIT7/Stain");
+        if (sh == null)
+        {
+            Debug.LogWarning("WorldMood: UNIT7Stain.shader not found. Put it in Assets/Resources to get the navy stains.");
+            return;
+        }
+
+        Material[] mats = new Material[3];
+        for (int i = 0; i < mats.Length; i++)
+        {
+            mats[i] = new Material(sh);
+            mats[i].SetTexture("_MainTex", MakeBlot(i + 1));
+            mats[i].SetColor("_Color", new Color(stainColor.r, stainColor.g, stainColor.b, stainOpacity));
+            made.Add(mats[i]);
+        }
+
+        Mesh quad = MakeQuad();
+        made.Add(quad);
+
+        Vector3 center = playerT != null ? playerT.position : Vector3.zero;
+        int placed = 0;
+        int tries = 0;
+
+        Random.State saved = Random.state;
+        Random.InitState(1234 + SceneManager.GetActiveScene().buildIndex);
+
+        while (placed < stainCount && tries < stainCount * 40)
+        {
+            tries++;
+
+            Vector2 c = Random.insideUnitCircle * stainAreaRadius;
+            Vector3 from = center + new Vector3(c.x, 60f, c.y);
+
+            RaycastHit hit;
+            if (!Physics.Raycast(from, Vector3.down, out hit, 140f, ~0, QueryTriggerInteraction.Ignore))
+            {
+                continue;
+            }
+            if (hit.normal.y < 0.92f)
+            {
+                continue;
+            }
+            if (playerT != null && hit.collider.transform.IsChildOf(playerT))
+            {
+                continue;
+            }
+
+            // keep the spawn point clear
+            Vector2 flat = new Vector2(hit.point.x - center.x, hit.point.z - center.z);
+            if (flat.sqrMagnitude < 9f)
+            {
+                continue;
+            }
+
+            // only on the sand when we know which renderers are ground
+            if (ground.Count > 0)
+            {
+                Renderer hr = hit.collider.GetComponent<Renderer>();
+                if (hr == null || !ground.Contains(hr))
+                {
+                    continue;
+                }
+            }
+
+            GameObject go = new GameObject("NavyStain");
+            go.transform.SetParent(transform, true);
+            go.transform.position = hit.point + hit.normal * 0.02f;
+            go.transform.rotation = Quaternion.FromToRotation(Vector3.up, hit.normal) * Quaternion.Euler(0f, Random.Range(0f, 360f), 0f);
+
+            float s = Random.Range(stainSize.x, stainSize.y);
+            go.transform.localScale = new Vector3(s, 1f, s * Random.Range(0.7f, 1.3f));
+
+            MeshFilter mf = go.AddComponent<MeshFilter>();
+            mf.sharedMesh = quad;
+            MeshRenderer mr = go.AddComponent<MeshRenderer>();
+            mr.sharedMaterial = mats[Random.Range(0, mats.Length)];
+            mr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            mr.receiveShadows = false;
+
+            placed++;
+        }
+
+        Random.state = saved;
+    }
+
+    Mesh MakeQuad()
+    {
+        Mesh m = new Mesh();
+        m.name = "StainQuad";
+        m.vertices = new Vector3[]
+        {
+            new Vector3(-0.5f, 0f, -0.5f),
+            new Vector3(-0.5f, 0f, 0.5f),
+            new Vector3(0.5f, 0f, 0.5f),
+            new Vector3(0.5f, 0f, -0.5f)
+        };
+        m.uv = new Vector2[]
+        {
+            new Vector2(0f, 0f),
+            new Vector2(0f, 1f),
+            new Vector2(1f, 1f),
+            new Vector2(1f, 0f)
+        };
+        m.triangles = new int[] { 0, 1, 2, 0, 2, 3 };
+        m.RecalculateBounds();
+        return m;
+    }
+
+    Texture2D MakeBlot(int seed)
+    {
+        int size = 256;
+        Texture2D tex = new Texture2D(size, size, TextureFormat.RGBA32, true);
+        tex.wrapMode = TextureWrapMode.Clamp;
+        Color32[] px = new Color32[size * size];
+        float o = seed * 17.3f;
+
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                float u = x / (size - 1f);
+                float v = y / (size - 1f);
+                float dx = u * 2f - 1f;
+                float dy = v * 2f - 1f;
+                float r = Mathf.Sqrt(dx * dx + dy * dy);
+
+                float wobble = (Mathf.PerlinNoise(u * 3f + o, v * 3f + o) - 0.5f) * 0.9f;
+                float edge = 0.62f + wobble * 0.5f;
+                float mask = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(edge, edge - 0.28f, r));
+                float mottle = 0.7f + 0.3f * Mathf.PerlinNoise(u * 9f + o, v * 9f + o);
+                float a = Mathf.Clamp01(mask * mottle);
+
+                px[y * size + x] = new Color32(255, 255, 255, (byte)(a * 255f));
+            }
+        }
+
+        tex.SetPixels32(px);
+        tex.Apply(true);
+        made.Add(tex);
+        return tex;
+    }
+
+    // ------------------------------------------------------------ atmosphere
+
+    void ApplyAtmosphere()
+    {
+        RenderSettings.fog = true;
+        RenderSettings.fogMode = FogMode.ExponentialSquared;
+        RenderSettings.fogColor = fogColor;
+        RenderSettings.fogDensity = fogDensity * (1f + rainAmount);
+
+        Material sky = RenderSettings.skybox;
+        if (sky != null)
+        {
+            Material copy = new Material(sky);
+            made.Add(copy);
+            if (copy.HasProperty("_Exposure"))
+            {
+                copy.SetFloat("_Exposure", copy.GetFloat("_Exposure") * skyExposure);
+            }
+            RenderSettings.skybox = copy;
+            DynamicGI.UpdateEnvironment();
+        }
+
+        Light sun = RenderSettings.sun;
+        if (sun == null)
+        {
+            Light[] lights = FindObjectsByType<Light>(FindObjectsSortMode.None);
+            for (int i = 0; i < lights.Length; i++)
+            {
+                if (lights[i].type == LightType.Directional)
+                {
+                    sun = lights[i];
+                    break;
+                }
+            }
+        }
+        if (sun != null)
+        {
+            sun.intensity *= sunDim;
+            sun.color = Color.Lerp(sun.color, new Color(0.82f, 0.87f, 0.95f, 1f), 0.35f);
+        }
+    }
+
+    // ------------------------------------------------------------ drizzle
+
+    float ResolveRain()
+    {
+        if (!autoRainByLevel || rainByLevel == null || rainByLevel.Length == 0)
+        {
+            return rain;
+        }
+        int idx = SceneManager.GetActiveScene().buildIndex - FirstLevelIndex();
+        if (idx < 0)
+        {
+            return rain;
+        }
+        if (idx >= rainByLevel.Length)
+        {
+            idx = rainByLevel.Length - 1;
+        }
+        return rainByLevel[idx];
+    }
+
+    static int FirstLevelIndex()
+    {
+        int n = SceneManager.sceneCountInBuildSettings;
+        for (int i = 0; i < n; i++)
+        {
+            string path = SceneUtility.GetScenePathByBuildIndex(i);
+            if (path.IndexOf("SampleScene", System.StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    void BuildRain()
+    {
+        if (rainAmount <= 0.01f)
+        {
+            return;
+        }
+
+        Shader glow = Shader.Find("UNIT7/Glow Sprite");
+        if (glow == null)
+        {
+            Debug.LogWarning("WorldMood: UNIT7Glow.shader not found, so the drizzle cannot show. Put it in Assets/Resources.");
+            return;
+        }
+
+        Material dropMat = new Material(glow);
+        dropMat.SetColor("_Color", Color.white);
+        dropMat.SetFloat("_Shape", 0f);
+        dropMat.SetFloat("_Softness", 1.2f);
+        made.Add(dropMat);
+
+        Material splashMat = new Material(glow);
+        splashMat.SetColor("_Color", Color.white);
+        splashMat.SetFloat("_Shape", 2f);
+        splashMat.SetFloat("_Softness", 1.5f);
+        made.Add(splashMat);
+
+        rainRoot = new GameObject("Drizzle").transform;
+
+        // the falling drops, in a box above the camera
+        GameObject go = new GameObject("DrizzleDrops");
+        go.transform.SetParent(rainRoot, false);
+        go.transform.localPosition = Vector3.zero;
+        go.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+
+        ParticleSystem drops = go.AddComponent<ParticleSystem>();
+        drops.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+
+        ParticleSystem.MainModule main = drops.main;
+        main.loop = true;
+        main.simulationSpace = ParticleSystemSimulationSpace.World;
+        main.startLifetime = 1.1f;
+        main.startSpeed = 15f;
+        main.startSize = new ParticleSystem.MinMaxCurve(0.02f, 0.035f);
+        main.startColor = new Color(0.8f, 0.88f, 1f, 0.32f);
+        main.maxParticles = 1500;
+
+        ParticleSystem.EmissionModule em = drops.emission;
+        em.rateOverTime = rainAmount * 500f;
+
+        ParticleSystem.ShapeModule shape = drops.shape;
+        shape.shapeType = ParticleSystemShapeType.Box;
+        shape.scale = new Vector3(26f, 26f, 0.5f);
+
+        if (rainSplashes)
+        {
+            ParticleSystem.CollisionModule col = drops.collision;
+            col.enabled = true;
+            col.type = ParticleSystemCollisionType.World;
+            col.mode = ParticleSystemCollisionMode.Collision3D;
+            col.dampen = 1f;
+            col.lifetimeLoss = 1f;
+            col.quality = ParticleSystemCollisionQuality.Low;
+            col.maxCollisionShapes = 24;
+        }
+
+        ParticleSystemRenderer dr = go.GetComponent<ParticleSystemRenderer>();
+        dr.renderMode = ParticleSystemRenderMode.Stretch;
+        dr.lengthScale = 2f;
+        dr.velocityScale = 0.03f;
+        dr.sharedMaterial = dropMat;
+        dr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        dr.receiveShadows = false;
+
+        if (rainSplashes)
+        {
+            // tiny splashes where drops land
+            GameObject sg = new GameObject("DrizzleSplash");
+            sg.transform.SetParent(go.transform, false);
+
+            ParticleSystem splash = sg.AddComponent<ParticleSystem>();
+            splash.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+
+            ParticleSystem.MainModule sm = splash.main;
+            sm.loop = false;
+            sm.playOnAwake = false;
+            sm.simulationSpace = ParticleSystemSimulationSpace.World;
+            sm.startLifetime = 0.28f;
+            sm.startSpeed = 0f;
+            sm.startSize = 0.22f;
+            sm.startColor = new Color(0.85f, 0.92f, 1f, 0.3f);
+            sm.maxParticles = 300;
+
+            ParticleSystem.EmissionModule se = splash.emission;
+            se.rateOverTime = 0f;
+            se.SetBursts(new ParticleSystem.Burst[] { new ParticleSystem.Burst(0f, 1) });
+
+            ParticleSystem.ShapeModule ss = splash.shape;
+            ss.enabled = false;
+
+            ParticleSystem.SizeOverLifetimeModule sol = splash.sizeOverLifetime;
+            sol.enabled = true;
+            sol.size = new ParticleSystem.MinMaxCurve(1f, AnimationCurve.Linear(0f, 0.4f, 1f, 1.5f));
+
+            ParticleSystem.ColorOverLifetimeModule scol = splash.colorOverLifetime;
+            scol.enabled = true;
+            Gradient g = new Gradient();
+            g.SetKeys(
+                new GradientColorKey[] { new GradientColorKey(Color.white, 0f), new GradientColorKey(Color.white, 1f) },
+                new GradientAlphaKey[] { new GradientAlphaKey(1f, 0f), new GradientAlphaKey(0f, 1f) });
+            scol.color = new ParticleSystem.MinMaxGradient(g);
+
+            ParticleSystemRenderer sr = sg.GetComponent<ParticleSystemRenderer>();
+            sr.renderMode = ParticleSystemRenderMode.HorizontalBillboard;
+            sr.sharedMaterial = splashMat;
+            sr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            sr.receiveShadows = false;
+
+            ParticleSystem.SubEmittersModule sub = drops.subEmitters;
+            sub.enabled = true;
+            sub.AddSubEmitter(splash, ParticleSystemSubEmitterType.Collision, ParticleSystemSubEmitterProperties.InheritNothing);
+        }
+
+        drops.Play();
+
+        if (rainSound != null)
+        {
+            AudioSource src = rainRoot.gameObject.AddComponent<AudioSource>();
+            src.clip = rainSound;
+            src.loop = true;
+            src.spatialBlend = 0f;
+            src.volume = Mathf.Lerp(0.08f, 0.5f, rainAmount);
+            src.Play();
+        }
+    }
+
+    void LateUpdate()
+    {
+        if (rainRoot == null)
+        {
+            return;
+        }
+        Camera c = Camera.main;
+        if (c != null)
+        {
+            rainRoot.position = c.transform.position + Vector3.up * 11f;
+        }
+    }
+}
