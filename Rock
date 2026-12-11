@@ -1,0 +1,46 @@
+
+using UnityEngine;
+
+public class Rock : MonoBehaviour
+{
+    private bool collected = false;
+
+    void OnTriggerEnter(Collider other)
+    {
+        if (other.CompareTag("Player"))
+        {
+            CollectRock();
+        }
+    }
+
+    void OnCollisionEnter(Collision collision)
+    {
+        if (collision.gameObject.CompareTag("Player"))
+        {
+            CollectRock();
+        }
+    }
+
+    void CollectRock()
+    {
+        if (collected)
+            return;
+
+        if (LevelManager.Instance == null)
+        {
+            Debug.LogError(
+                "Rock: LevelManager.Instance is missing! Rock: " +
+                gameObject.name
+            );
+            return;
+        }
+
+        collected = true;
+
+        Debug.Log("ROCK PICKED UP: " + gameObject.name);
+
+        LevelManager.Instance.RockCollected();
+
+        Destroy(gameObject);
+    }
+}
