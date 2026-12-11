@@ -1,0 +1,112 @@
+using UnityEngine;
+using UnityEngine.AI;
+
+public class EnemyChase : MonoBehaviour
+{
+    public Transform player;
+    public float detectRadius = 12f;
+    public float catchDistance = 1.5f;
+    public float chaseSpeed = 4f;
+    public float roamSpeed = 1.5f;
+    public float roamRadius = 8f;
+
+    NavMeshAgent agent;
+    PlayerRespawn playerRespawn;
+    Vector3 home;
+    float nextRoamTime;
+
+    void OnEnable()
+    {
+        PlayerRespawn.OnRespawned += GoHome;
+    }
+
+    void OnDisable()
+    {
+        PlayerRespawn.OnRespawned -= GoHome;
+    }
+
+    void Start()
+    {
+        agent = GetComponent<NavMeshAgent>();
+        home = transform.position;
+
+        if (player == null)
+        {
+            GameObject p = GameObject.FindGameObjectWithTag("Player");
+            if (p != null)
+            {
+                player = p.transform;
+            }
+        }
+        if (player != null)
+        {
+            playerRespawn = player.GetComponent<PlayerRespawn>();
+        }
+    }
+
+    void Update()
+    {
+        if (player == null || agent == null || !agent.isOnNavMesh)
+        {
+            return;
+        }
+
+        // While the catch sequence plays, the enemy stands still
+        if (playerRespawn != null && playerRespawn.IsCaught)
+        {
+            agent.isStopped = true;
+            return;
+        }
+        agent.isStopped = false;
+
+        float dist = Vector3.Distance(transform.position, player.position);
+
+        bool canChase = false;
+        NavMeshHit hit = default(NavMeshHit);
+        if (dist <= detectRadius)
+        {
+            canChase = NavMesh.SamplePosition(player.position, out hit, 3f, NavMesh.AllAreas);
+        }
+
+        if (canChase)
+        {
+            agent.speed = chaseSpeed;
+            agent.SetDestination(hit.position);
+        }
+        else
+        {
+            agent.speed = roamSpeed;
+            if (Time.time >= nextRoamTime)
+            {
+                Vector3 random = home + Random.insideUnitSphere * roamRadius;
+                NavMeshHit roamHit;
+                if (NavMesh.SamplePosition(random, out roamHit, 3f, NavMesh.AllAreas))
+                {
+                    agent.SetDestination(roamHit.position);
+                }
+                nextRoamTime = Time.time + Random.Range(2f, 5f);
+            }
+        }
+
+        if (dist <= catchDistance && playerRespawn != null)
+        {
+            playerRespawn.Caught(transform);
+        }
+    }
+
+    // Called when the player respawns
+    void GoHome()
+    {
+        if (agent != null && agent.isOnNavMesh)
+        {
+            agent.Warp(home);
+            agent.ResetPath();
+        }
+    }
+
+    void OnDrawGizmosSelected()
+    {
+        Gizmos.color = Color.red;
+        Gizmos.DrawWireSphere(transform.position, detectRadius);
+    }
+}
